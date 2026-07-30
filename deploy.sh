@@ -51,9 +51,12 @@ else
 fi
 
 echo "── 4. Tekshiruv ──────────────────────────────────────────"
-for i in $(seq 1 20); do
+# "ready":true — model yuklangan VA barcha espeak ovozlari tayyor.
+# Ovozlar fonda ~2s/til quriladi; tayyor bo'lmasa birinchi so'rov shuni kutadi.
+for i in $(seq 1 30); do
   H=$(curl -s -m 5 http://127.0.0.1:8000/health || true)
-  case "$H" in *'"model_loaded":true'*) echo "OK: $H"; break;; esac
+  case "$H" in *'"ready":true'*) echo "OK: $H"; break;; esac
+  case "$H" in *'"model_loaded":true'*) echo "model tayyor, ovozlar qurilmoqda: $H";; esac
   sleep 5
 done
 

@@ -92,7 +92,21 @@ Verdict thresholds: `≥85 excellent`, `≥70 good`, `≥50 fair`, else `poor`.
 Lists supported languages.
 
 ### `GET /health`
-Reports whether the model is loaded.
+Reports whether the service is ready to serve, plus live load info.
+
+```json
+{
+  "status": "ok",
+  "model_loaded": true,
+  "espeak_voices_ready": 8,
+  "espeak_voices_total": 8,
+  "ready": true,
+  "pending": 0
+}
+```
+
+`ready` is true only once the model **and** every espeak voice are built. Gate
+deploys and load-balancer health checks on `ready`, not on `model_loaded`.
 
 ## cURL example
 
@@ -110,17 +124,71 @@ in a worker thread — **never on the event loop**. This keeps the API responsiv
 (`/health`, `/languages`, static files answer in milliseconds) even while many
 assessments are in flight.
 
-Load is bounded by two knobs (env vars):
+Load is bounded by these knobs (env vars):
 
 | Env var | Default | Meaning |
 |---------|---------|---------|
-| `MAX_CONCURRENCY` | `cores - 1` | Assessments running the heavy pipeline at once |
+| `MAX_CONCURRENCY` | `cores / 2` | Assessments running the heavy pipeline at once |
 | `MAX_QUEUE` | `MAX_CONCURRENCY * 40` | Accepted-but-waiting requests before shedding load |
-| `TORCH_THREADS` | `1` | Intra-op threads per inference (low = better under concurrency) |
+| `TORCH_THREADS` | `cores / MAX_CONCURRENCY`, ≤ 4 | Intra-op threads per inference |
 | `MAX_UPLOAD_BYTES` | `5 MB` | Reject larger uploads with `413` |
+| `QUANTIZE_INT8` | `0` | int8-quantize the Linear layers (see below) |
+| `TRIM_SILENCE` | `0` | Cut the silence around the word before inference (see below) |
+| `TRIM_FLOOR_DB` | `50` | How far below the loudest frame still counts as speech |
 
 When the queue is full, extra requests get a clean **`503`** ("Server is at
 capacity, retry shortly") instead of piling up and exhausting memory.
+
+### Where the time goes
+
+Per-stage cost of one request, measured on a 10-core CPU, single thread, with a
+2.84 s clip:
+
+| Stage | Cost | Notes |
+|-------|------|-------|
+| ffmpeg decode | ~20 ms | subprocess, releases the GIL |
+| reference phonemes | ~0.2 ms | espeak, backend reused; ~0 ms on an `lru_cache` hit |
+| wav2vec2 conv extractor | ~50 ms | linear in clip length — this is what `TRIM_SILENCE` cuts |
+| wav2vec2 transformer (24 layers) | ~127 ms | `TORCH_THREADS=2` takes the pair to ~148 ms total |
+
+Inference dominates once espeak is fixed, and it scales poorly with threads:
+1 → 2 threads buys ~20%, 2 → 4 another ~9%, 4 → 8 nothing. Don't expect much
+from thread tuning; `MAX_CONCURRENCY` for throughput and a shorter clip for
+latency are the levers that actually move.
+
+**The espeak backend must be reused.** `phonemizer.phonemize()` builds a fresh
+`EspeakBackend` on every call, and that constructor costs **~2.2 s** — it dlopens
+libespeak-ng and re-scans the voice data. It used to dominate every request for a
+word not yet in the cache, i.e. essentially every request in a learning app:
+
+| | before (backend per call) | after (backend reused) |
+|--|--|--|
+| cold word, end-to-end | 2233–3127 ms | **102–123 ms** |
+| repeated word | 116 ms | 102 ms |
+| first word in a new language | ~2400 ms | ~106 ms |
+
+Scores are unchanged — byte-identical phonemes across all eight languages.
+
+The voices are built in a background thread at startup (~2 s each), so
+**wait for `"ready":true` on `/health` before sending traffic**; the first
+request in a language whose voice isn't built yet still pays for it once.
+
+### Optional accelerations
+
+Both are off by default and both need measuring on your own hardware —
+`python bench_pipeline.py` reports the per-stage breakdown and a recommendation:
+
+- **`QUANTIZE_INT8=1`** — int8-quantizes the Linear layers. Cuts the fp32
+  weights from ~1.3 GB to ~330 MB, which decides whether the process fits in
+  4 GB RAM or swaps. Speed depends on the CPU backend: typically faster with
+  fbgemm (Linux x86-64), measurably **slower** with qnnpack (Apple Silicon —
+  0.3–0.5x here). Phoneme output was identical in testing.
+- **`TRIM_SILENCE=1`** — cuts the dead air around the word. Inference cost is
+  linear in clip length, so a 5 s recording of a 0.6 s word wastes ~4x the CPU;
+  trimming gave **2.2–3.8x** on long clips. Caveat: the feature extractor
+  normalises over the whole clip, so removing silence shifts the input
+  statistics — most words scored identically, some moved by one phoneme.
+  Re-check your verdict thresholds against real recordings before enabling.
 
 **Measured on a 10-core CPU (single process):**
 
@@ -131,7 +199,15 @@ capacity, retry shortly") instead of piling up and exhausting memory.
 | 100 (warm)         | ~22 req/s | median 13 ms, max 34 ms |
 
 Throughput is flat from ~9 concurrent onward: **the CPU is saturated at ~22 req/s**,
-which is this machine's ceiling. A single word takes ~0.2 s warm.
+which is this machine's ceiling. A single word takes ~0.1 s warm.
+
+### Memory: run exactly one worker per box
+
+The fp32 model needs ~1.3 GB of weights and peaks around **1.7 GB RSS**. On a
+4 GB server that fits once and only once — a second uvicorn/gunicorn worker
+loads its own full copy, pushes the box into swap, and turns 0.1 s requests into
+multi-second ones. Keep `--workers 1` (the default) and scale with more boxes,
+not more processes; `QUANTIZE_INT8=1` is the way to buy headroom on one box.
 
 **Handling a 1000-request burst:**
 

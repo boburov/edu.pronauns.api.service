@@ -18,6 +18,8 @@ import io
 import logging
 import os
 import subprocess
+import threading
+import time
 from contextlib import asynccontextmanager
 from functools import lru_cache
 from pathlib import Path
@@ -96,13 +98,40 @@ MAX_NOISE_FLATNESS = float(os.environ.get("MAX_NOISE_FLATNESS", 0.75))
 # parallel (a threadpool via asyncio.to_thread) and reject the overflow with a
 # clean 503 instead of letting 1000 simultaneous requests exhaust memory.
 CPU_COUNT = os.cpu_count() or 4
-# How many assessments may run the heavy pipeline at the same instant.
-MAX_CONCURRENCY = int(os.environ.get("MAX_CONCURRENCY", max(1, CPU_COUNT - 1)))
+# How many assessments may run the heavy pipeline at the same instant. Half the
+# cores, so each running inference still gets more than one thread — a single
+# request finishing fast matters more here than peak throughput. On a 2-core box
+# this is 1 (one request, both cores).
+# Clamped to >=1: a 0 here would divide by zero below and deadlock the semaphore.
+MAX_CONCURRENCY = max(1, int(os.environ.get("MAX_CONCURRENCY", max(1, CPU_COUNT // 2))))
 # How many requests may be waiting for a slot before we shed load with a 503.
 MAX_QUEUE = int(os.environ.get("MAX_QUEUE", MAX_CONCURRENCY * 40))
-# Per-inference intra-op threads. With many parallel requests we keep this low
-# to avoid thread oversubscription (all cores fighting over one request).
-TORCH_THREADS = int(os.environ.get("TORCH_THREADS", 1))
+# Per-inference intra-op threads: divide the cores among the parallel slots, so
+# the cores are used but never oversubscribed. Capped at 4 because wav2vec2 CPU
+# inference stops scaling past that (measured 1->2 threads -20%, 2->4 -9%,
+# 4->8 nothing).
+TORCH_THREADS = int(
+    os.environ.get("TORCH_THREADS", max(1, min(4, CPU_COUNT // MAX_CONCURRENCY)))
+)
+
+# --- Optional accelerations (opt-in: measure on your own box first) ---------- #
+# int8 dynamic quantization of the Linear layers. Cuts the fp32 weights from
+# ~1.3 GB to ~330 MB, which is the difference between fitting and swapping on a
+# 4 GB server. Speed depends entirely on the CPU backend: fast with fbgemm
+# (Linux x86-64 with AVX2/AVX512), *slower* with qnnpack (Apple Silicon), so it
+# stays off until you have measured it — see `bench_pipeline.py`.
+QUANTIZE_INT8 = os.environ.get("QUANTIZE_INT8", "0").lower() in {"1", "true", "yes"}
+# Cut the silence surrounding the word before inference. Inference cost is
+# linear in clip length, so a 5 s recording of a 0.6 s word wastes ~4x the CPU.
+# Off by default because it also changes the score slightly: the feature
+# extractor normalises over the whole clip, so removing silence shifts the
+# input statistics (measured 2.2-3.8x faster; most words score identically,
+# some shift by one phoneme). Turn on, then re-check your score thresholds.
+TRIM_SILENCE = os.environ.get("TRIM_SILENCE", "0").lower() in {"1", "true", "yes"}
+# How far below the clip's loudest frame still counts as speech worth keeping.
+# -50 dB is deliberately conservative: quiet word-initial consonants (/h/, /f/)
+# must survive the cut.
+TRIM_FLOOR_DB = float(os.environ.get("TRIM_FLOOR_DB", 50.0))
 
 # Created lazily inside the running event loop (see lifespan).
 _semaphore: Optional[asyncio.Semaphore] = None
@@ -168,20 +197,71 @@ async def lifespan(app: FastAPI):
         "Concurrency limits: max_parallel=%d, max_queue=%d, torch_threads=%d (cores=%d)",
         MAX_CONCURRENCY, MAX_QUEUE, TORCH_THREADS, CPU_COUNT,
     )
+    logger.info(
+        "Accelerations: quantize_int8=%s, trim_silence=%s (floor=-%.0f dB)",
+        QUANTIZE_INT8, TRIM_SILENCE, TRIM_FLOOR_DB,
+    )
+
+    # Nothing here ever trains, so drop autograd bookkeeping process-wide.
+    torch.set_grad_enabled(False)
 
     logger.info("Loading phoneme model '%s' (first run downloads ~1 GB)...", MODEL_ID)
     try:
         from transformers import AutoModelForCTC, AutoProcessor
 
         state.processor = AutoProcessor.from_pretrained(MODEL_ID)
-        state.model = AutoModelForCTC.from_pretrained(MODEL_ID)
-        state.model.eval()
+        model = AutoModelForCTC.from_pretrained(MODEL_ID)
+        model.eval()
+        # Regularisation that only applies while training, but the config turns
+        # both on — make sure neither can perturb an inference pass.
+        model.config.apply_spec_augment = False
+        model.config.layerdrop = 0.0
+
+        if QUANTIZE_INT8:
+            import torch.nn as nn
+
+            engines = [e for e in torch.backends.quantized.supported_engines if e != "none"]
+            if engines:
+                torch.backends.quantized.engine = engines[-1]
+            logger.info(
+                "Applying int8 dynamic quantization (engine=%s)...",
+                torch.backends.quantized.engine,
+            )
+            model = torch.quantization.quantize_dynamic(
+                model, {nn.Linear}, dtype=torch.qint8
+            )
+            model.eval()
+
+        state.model = model
         state.loaded = True
         logger.info("Model loaded successfully.")
+
+        # First inference in a fresh process is several times slower than the
+        # rest (lazy kernel selection, allocator warm-up). Pay it here instead
+        # of making the first real user wait for it.
+        # Faint noise rather than pure silence, so the feature extractor's
+        # variance normalisation sees a realistic input.
+        warm = (
+            np.random.default_rng(0)
+            .standard_normal(int(TARGET_SR * 1.0))
+            .astype(np.float32)
+            * 0.01
+        )
+        started = time.perf_counter()
+        inputs = state.processor(warm, sampling_rate=TARGET_SR, return_tensors="pt")
+        with torch.inference_mode():
+            state.model(inputs.input_values)
+        logger.info("Model warm-up pass: %.0f ms", (time.perf_counter() - started) * 1000)
     except Exception as exc:  # noqa: BLE001 - surface any load failure via /health
         state.error = str(exc)
         state.loaded = False
         logger.exception("Failed to load model: %s", exc)
+
+    # Building the eight espeak backends takes ~2.2 s each, so do it off the
+    # startup path: the server begins serving immediately and the voices land a
+    # few seconds later. Anything that arrives first builds its own voice.
+    threading.Thread(target=prewarm_espeak, name="espeak-prewarm", daemon=True).start()
+
     yield
     # nothing to clean up
 
@@ -329,6 +409,34 @@ def check_is_speech(data: np.ndarray) -> None:
         )
 
 
+def trim_silence(data: np.ndarray) -> np.ndarray:
+    """Drop the silence before and after the spoken word.
+
+    The user holds the record button for as long as they like, but the model's
+    cost is linear in clip length — a 5 s recording of a 0.6 s word spends ~4x
+    the CPU on nothing. We keep every frame within `TRIM_FLOOR_DB` of the
+    loudest one, plus a frame of slack so a quiet word-initial consonant is not
+    cut mid-sound. The caller still pads with `PAD_S` of silence afterwards,
+    which is what actually gives the model its run-up into the first phoneme.
+    """
+    frame, hop = 400, 160  # 25 ms window, 10 ms hop at 16 kHz
+    if data.size < frame * 2:
+        return data
+
+    frames = np.lib.stride_tricks.sliding_window_view(data, frame)[::hop]
+    rms = np.sqrt(np.mean(frames.astype(np.float32) ** 2, axis=1))
+    if not rms.size or rms.max() <= 0.0:
+        return data
+
+    loud = np.flatnonzero(rms >= rms.max() * (10.0 ** (-TRIM_FLOOR_DB / 20.0)))
+    if loud.size == 0:
+        return data
+
+    start = max(0, loud[0] * hop - frame)
+    end = min(data.size, loud[-1] * hop + 2 * frame)
+    return data[start:end]
+
+
 def condition_audio(data: np.ndarray) -> np.ndarray:
     """Level-normalise and pad the clip so the model hears the whole word.
 
@@ -342,6 +450,12 @@ def condition_audio(data: np.ndarray) -> np.ndarray:
 
     peak = float(np.max(np.abs(data)))
     data = data * (TARGET_PEAK / peak)
+
+    if TRIM_SILENCE:
+        # Drop the dead air the user recorded around the word, then pad below as
+        # usual — the padding is what the model needs, and PAD_S of it is far
+        # cheaper than the seconds of silence a phone recorder captures.
+        data = trim_silence(data)
 
     pad = np.zeros(int(TARGET_SR * PAD_S), dtype=np.float32)
     return np.concatenate([pad, data, pad])
@@ -359,7 +473,7 @@ def predict_phonemes(audio: np.ndarray) -> str:
     inputs = state.processor(
         audio, sampling_rate=TARGET_SR, return_tensors="pt", padding=True
     )
-    with torch.no_grad():
+    with torch.inference_mode():
         logits = state.model(inputs.input_values).logits
     predicted_ids = torch.argmax(logits, dim=-1)
     decoded = state.processor.batch_decode(predicted_ids)[0]
@@ -378,6 +492,69 @@ def predict_phonemes(audio: np.ndarray) -> str:
     return phonemes
 
 
+# --- espeak backends ------------------------------------------------------- #
+# phonemizer's top-level `phonemize()` helper constructs a brand-new
+# EspeakBackend on *every* call, and that constructor costs ~2.2 s (measured):
+# it dlopens libespeak-ng and re-scans the voice data. That single line was the
+# dominant cost of a cold request — far more than the neural network itself.
+#
+# So we build one backend per language and keep it. Reusing it drops the same
+# work to ~0.2 ms (measured: 2196 ms -> 0.16 ms per word, byte-identical
+# phonemes across all eight supported languages).
+#
+# libespeak-ng is a process-wide singleton and is NOT thread-safe, while we
+# phonemize from a threadpool — every entry into espeak therefore takes one
+# global lock. It only costs a fraction of a millisecond, and only on an
+# lru_cache miss, so contention is irrelevant.
+_ESPEAK_LOCK = threading.Lock()
+_espeak_backends: dict[str, object] = {}
+_espeak_separator = None
+
+
+def _espeak_backend(espeak_code: str):
+    """Return the cached EspeakBackend for `espeak_code`, building it on demand.
+
+    Callers must already hold `_ESPEAK_LOCK`.
+    """
+    backend = _espeak_backends.get(espeak_code)
+    if backend is None:
+        from phonemizer.backend import EspeakBackend
+
+        # These kwargs mirror phonemizer.phonemize()'s defaults, so the phoneme
+        # strings are exactly what the previous implementation produced —
+        # verified byte-identical over all eight languages. Everything else is
+        # left at its default on purpose (notably punctuation_marks, whose
+        # accepted type has varied between phonemizer releases).
+        backend = EspeakBackend(
+            espeak_code,
+            preserve_punctuation=False,
+            with_stress=False,
+            language_switch="keep-flags",
+            words_mismatch="ignore",
+        )
+        _espeak_backends[espeak_code] = backend
+    return backend
+
+
+def prewarm_espeak() -> None:
+    """Build every language's backend up front so no request pays the ~2.2 s.
+
+    Runs in a background thread at startup; a request for a language that isn't
+    ready yet simply builds it itself (same lock, same cache).
+    """
+    for code, info in SUPPORTED_LANGUAGES.items():
+        started = time.perf_counter()
+        try:
+            with _ESPEAK_LOCK:
+                _espeak_backend(info["espeak"])
+        except Exception as exc:  # noqa: BLE001 - a missing voice must not kill startup
+            logger.warning("Could not prewarm espeak voice '%s': %s", code, exc)
+            continue
+        logger.info(
+            "espeak voice '%s' ready (%.0f ms)", code, (time.perf_counter() - started) * 1000
+        )
+
+
 @lru_cache(maxsize=8192)
 def reference_phonemes(word: str, espeak_code: str) -> str:
     """Get the canonical phoneme sequence for `word` via phonemizer/espeak-ng.
@@ -387,19 +564,15 @@ def reference_phonemes(word: str, espeak_code: str) -> str:
     practice words, making this a large win — espeak is only invoked on a miss.
     (lru_cache is thread-safe, which matters because we call this from threads.)
     """
-    from phonemizer import phonemize
-    from phonemizer.separator import Separator
-
+    global _espeak_separator
     try:
-        out = phonemize(
-            word,
-            language=espeak_code,
-            backend="espeak",
-            separator=Separator(phone=" ", word="", syllable=""),
-            strip=True,
-            with_stress=False,
-            preserve_punctuation=False,
-        )
+        with _ESPEAK_LOCK:
+            if _espeak_separator is None:
+                from phonemizer.separator import Separator
+
+                _espeak_separator = Separator(phone=" ", word="", syllable="")
+            backend = _espeak_backend(espeak_code)
+            out = backend.phonemize([word], separator=_espeak_separator, strip=True)[0]
     except RuntimeError as exc:
         # espeak-ng missing, or voice not installed
         raise AssessmentError(
@@ -457,6 +630,12 @@ class HealthResponse(BaseModel):
     pending: int = 0
     max_concurrency: int = MAX_CONCURRENCY
     max_queue: int = MAX_QUEUE
+    # Building an espeak voice takes ~2 s and happens in the background after
+    # startup. Until a voice is ready, the first request in that language pays
+    # for it — so a deploy should wait for `ready` before sending traffic.
+    espeak_voices_ready: int = 0
+    espeak_voices_total: int = len(SUPPORTED_LANGUAGES)
+    ready: bool = False
 
 
 # --------------------------------------------------------------------------- #
@@ -551,14 +730,19 @@ async def languages() -> LanguagesResponse:
 
 @app.get("/health", response_model=HealthResponse)
 async def health() -> HealthResponse:
+    voices = len(_espeak_backends)
+    fully_ready = state.loaded and voices >= len(SUPPORTED_LANGUAGES)
     return HealthResponse(
-        status="ok" if state.loaded else "loading",
+        status="ok" if fully_ready else "loading",
         model_id=MODEL_ID,
         model_loaded=state.loaded,
         error=state.error,
         pending=_pending,
         max_concurrency=MAX_CONCURRENCY,
         max_queue=MAX_QUEUE,
+        espeak_voices_ready=voices,
+        espeak_voices_total=len(SUPPORTED_LANGUAGES),
+        ready=fully_ready,
     )
 
 
