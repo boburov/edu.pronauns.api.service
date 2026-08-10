@@ -91,6 +91,26 @@ Verdict thresholds: `≥85 excellent`, `≥70 good`, `≥50 fair`, else `poor`.
 ### `GET /languages`
 Lists supported languages.
 
+### `GET /me`
+Requires a key. Reports what that key is entitled to — plan, limits, quota
+used, expiry. Answers even when the subscription is expired or out of quota
+(`"active": false` plus a `reason`), because that is exactly when a customer
+needs to look.
+
+```json
+{
+  "enforced": true,
+  "active": true,
+  "reason": null,
+  "consumer": "SevenEdu (o'zimiz)",
+  "plan": { "key": "basic", "name": "Basic", "concurrency": 1,
+            "rate_limit_rpm": 60, "priority": 3, "monthly_quota": -1 },
+  "quota_used": 1284,
+  "quota_remaining": null,
+  "expires_at": "2027-08-09T12:00:00.000Z"
+}
+```
+
 ### `GET /health`
 Reports whether the service is ready to serve, plus live load info.
 
@@ -112,10 +132,84 @@ deploys and load-balancer health checks on `ready`, not on `model_loaded`.
 
 ```bash
 curl -X POST http://127.0.0.1:8000/assess \
+  -H "X-API-Key: pk_a1b2c3d4.…" \
   -F "audio=@hello.wav" \
   -F "word=hello" \
   -F "language=en-us"
 ```
+
+## Authentication & plans
+
+`/assess` and `/me` require an API key — `X-API-Key: <key>` or
+`Authorization: Bearer <key>`. Keys, plans and expiry dates live in the admin
+panel (`lc-total/admin_server`, the **control plane**); this service caches
+them and does the enforcing itself (`gateway.py`).
+
+### What a plan buys
+
+Inference cost is fixed — ~100 ms of CPU per word, ~22 req/s per box. No plan
+makes a single request faster. What a higher plan buys is **throughput and
+position in the queue**:
+
+| Plan | Price | Parallel slots | req/min | Queue priority |
+|------|-------|----------------|---------|----------------|
+| `basic` | $40/mo | 1 | 60 | 3 |
+| `pro` | $80/mo | 2 | 120 | 2 |
+| `max` | $120/mo | 4 | 240 | 1 (served first) |
+
+A 100-request burst drains in ~100 s on `basic`, ~50 s on `pro`, ~25 s on
+`max`. On an idle box every plan answers in the same ~100 ms — deliberately:
+slowing a paying customer down for appearances wastes a slot someone else
+could use.
+
+Two gates enforce this, in order: the subscription's own slots (so one
+customer cannot occupy the whole box), then the box's `MAX_CONCURRENCY`,
+handed to the highest-priority waiter each time a slot frees.
+
+### Configuration
+
+| Env var | Default | Meaning |
+|---------|---------|---------|
+| `CONTROL_PLANE_URL` | — | e.g. `https://admin.example.com/api`. **Unset = no key checking at all** |
+| `API_GATEWAY_SECRET` | — | shared secret; must match the admin server's |
+| `AUTH_CACHE_TTL` | `60` | how long an authorization answer stays fresh (= the delay before a panel change takes effect) |
+| `AUTH_STALE_GRACE` | `1800` | how long cached keys keep working while the control plane is unreachable |
+| `USAGE_FLUSH_S` | `15` | how often counted usage is shipped to the panel |
+| `CONTROL_PLANE_TIMEOUT` | `5` | per-call timeout, seconds |
+
+Leaving `CONTROL_PLANE_URL` unset keeps the service exactly as it was before
+keys existed — useful locally and for `bench_pipeline.py`. It logs a warning
+at startup so an unprotected production box is not a silent surprise.
+
+### Error codes
+
+| Status | `code` | Meaning |
+|--------|--------|---------|
+| 401 | `missing_api_key` | no key sent |
+| 401 | `invalid_api_key` | unknown or malformed key |
+| 401 | `key_revoked` | key was revoked in the panel |
+| 402 | `subscription_expired` | plan ran out — renew. No grace period |
+| 402 | `subscription_canceled` | customer canceled |
+| 403 | `subscription_suspended` | suspended by an admin |
+| 429 | `rate_limited` | over req/min; honour `Retry-After` |
+| 429 | `quota_exceeded` | monthly quota spent |
+| 503 | `authorization_unavailable` | control plane down longer than `AUTH_STALE_GRACE` |
+
+Successful responses carry `X-RateLimit-Limit`, `X-RateLimit-Remaining`,
+`X-Plan`, and — when a monthly quota applies — `X-Quota-Limit` /
+`X-Quota-Used`. Back off on those rather than waiting for the 429.
+
+### Usage accounting
+
+Requests are counted in memory and shipped as deltas every 15 s, not written
+per request. A flush that fails is merged back and retried, so a control-plane
+restart costs a delay, not data. The counters also survive a deploy: shutdown
+flushes before the process exits.
+
+Check the wiring with `python test_gateway.py` — it fakes the control plane,
+needs neither the model nor the network, and covers the claims above
+(priority ordering, per-subscription slots, rate limit, quota, stale-cache
+behaviour, flush retry).
 
 ## Concurrency & scaling (CPU, bursty traffic)
 
@@ -135,6 +229,10 @@ Load is bounded by these knobs (env vars):
 | `QUANTIZE_INT8` | `0` | int8-quantize the Linear layers (see below) |
 | `TRIM_SILENCE` | `0` | Cut the silence around the word before inference (see below) |
 | `TRIM_FLOOR_DB` | `50` | How far below the loudest frame still counts as speech |
+
+Per-key limits (plan slots, req/min, queue priority) sit on top of these —
+see [Authentication & plans](#authentication--plans). `MAX_CONCURRENCY` is
+still the box's real ceiling; a plan only decides who gets those slots first.
 
 When the queue is full, extra requests get a clean **`503`** ("Server is at
 capacity, retry shortly") instead of piling up and exhausting memory.

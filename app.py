@@ -52,7 +52,7 @@ _locate_espeak_library()
 import numpy as np
 import soundfile as sf
 import torch
-from fastapi import FastAPI, File, Form, UploadFile
+from fastapi import FastAPI, File, Form, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.requests import Request
 from fastapi.responses import FileResponse, JSONResponse
@@ -62,6 +62,10 @@ from pydantic import BaseModel, Field
 # Normalisation + scoring live in `phonetics.py` — pure functions over IPA
 # symbols, driven by articulatory features, shared by every supported language.
 from phonetics import alignment_score, normalize_phonemes
+
+# API key checking, tiering and usage counting. Fully inert unless
+# CONTROL_PLANE_URL and API_GATEWAY_SECRET are set — see gateway.py.
+import gateway
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("pronunciation")
@@ -133,8 +137,11 @@ TRIM_SILENCE = os.environ.get("TRIM_SILENCE", "0").lower() in {"1", "true", "yes
 # must survive the cut.
 TRIM_FLOOR_DB = float(os.environ.get("TRIM_FLOOR_DB", 50.0))
 
-# Created lazily inside the running event loop (see lifespan).
-_semaphore: Optional[asyncio.Semaphore] = None
+# The MAX_CONCURRENCY gate lives in gateway.PriorityGate, created inside the
+# running event loop (see lifespan). It is a semaphore that hands each freed
+# slot to the highest-priority waiter, so a paid tier is actually served
+# first under load — a plain asyncio.Semaphore is strictly FIFO and would
+# make the tier meaningless exactly when it matters.
 _pending: int = 0  # requests currently accepted (queued + running)
 
 # Supported languages -> espeak-ng voice code used by phonemizer.
@@ -188,10 +195,10 @@ state = ModelState()
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Load the wav2vec2 model exactly once, when the server starts."""
-    global _semaphore
     # Bound how many CPU inferences run at once, and cap intra-op threads so
-    # parallel requests don't oversubscribe the cores.
-    _semaphore = asyncio.Semaphore(MAX_CONCURRENCY)
+    # parallel requests don't oversubscribe the cores. The gate also opens the
+    # API key checker and the usage flusher (both no-ops when unconfigured).
+    await gateway.startup(MAX_CONCURRENCY)
     torch.set_num_threads(TORCH_THREADS)
     logger.info(
         "Concurrency limits: max_parallel=%d, max_queue=%d, torch_threads=%d (cores=%d)",
@@ -263,7 +270,10 @@ async def lifespan(app: FastAPI):
     threading.Thread(target=prewarm_espeak, name="espeak-prewarm", daemon=True).start()
 
     yield
-    # nothing to clean up
+
+    # Ship the last few seconds of counted usage before the process goes away,
+    # otherwise every deploy quietly loses that traffic from the invoice.
+    await gateway.shutdown()
 
 
 app = FastAPI(title="Pronunciation Assessment API", version="1.0.0", lifespan=lifespan)
@@ -282,6 +292,19 @@ async def assessment_error_handler(_: Request, exc: AssessmentError) -> JSONResp
     return JSONResponse(
         status_code=exc.status_code,
         content={"detail": exc.message, "code": exc.code},
+    )
+
+
+@app.exception_handler(gateway.GatewayError)
+async def gateway_error_handler(
+    _: Request, exc: gateway.GatewayError
+) -> JSONResponse:
+    """Same shape as AssessmentError, plus headers — a 429 must carry
+    `Retry-After` or clients can only guess when to come back."""
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": exc.message, "code": exc.code},
+        headers=exc.headers or None,
     )
 
 
@@ -636,6 +659,10 @@ class HealthResponse(BaseModel):
     espeak_voices_ready: int = 0
     espeak_voices_total: int = len(SUPPORTED_LANGUAGES)
     ready: bool = False
+    # API key checking status. `enforced:false` means /assess is open.
+    # Alert on `last_ok_age_s` approaching `stale_grace_s`: past it, cached
+    # keys stop being honoured and every request gets a 503.
+    control_plane: dict = Field(default_factory=dict)
 
 
 # --------------------------------------------------------------------------- #
@@ -657,11 +684,17 @@ def _assess_sync(
 
 @app.post("/assess", response_model=AssessResponse)
 async def assess(
+    request: Request,
+    response: Response,
     audio: UploadFile = File(...),
     word: str = Form(...),
     language: str = Form(...),
 ) -> AssessResponse:
     global _pending
+
+    # Key, subscription, quota and rate limit — before any CPU is spent, so a
+    # refused request costs us nothing. Raises GatewayError (401/402/403/429).
+    record = await gateway.authorize(request.headers)
 
     lang = language.strip().lower()
     if lang not in SUPPORTED_LANGUAGES:
@@ -696,17 +729,37 @@ async def assess(
     espeak_code = SUPPORTED_LANGUAGES[lang]["espeak"]
 
     _pending += 1
+    started = time.perf_counter()
     try:
-        assert _semaphore is not None
-        # Only MAX_CONCURRENCY assessments hold the semaphore at once; the rest
-        # await their turn here. The heavy work runs in a thread so the event
-        # loop stays free to accept new connections and serve /health, /static.
-        async with _semaphore:
+        # Two gates: the subscription's own slots (what the tier sells) and
+        # then the box's MAX_CONCURRENCY, handed out highest tier first. The
+        # heavy work runs in a thread so the event loop stays free to accept
+        # new connections and serve /health, /static.
+        async with gateway.admit(record):
             accuracy, pred, ref = await asyncio.to_thread(
                 _assess_sync, raw, word, espeak_code, lang
             )
+    except AssessmentError:
+        # A rejected clip (silence, noise, unreadable audio) is the caller's
+        # problem, not a service failure — count it as rejected, not failed.
+        gateway.note(
+            record.subscription_id or "", "rejected",
+            int((time.perf_counter() - started) * 1000),
+        )
+        raise
+    except Exception:
+        gateway.note(
+            record.subscription_id or "", "failed",
+            int((time.perf_counter() - started) * 1000),
+        )
+        raise
     finally:
         _pending -= 1
+
+    gateway.note_success(record, int((time.perf_counter() - started) * 1000))
+    # Limit headers let a client back off before it earns a 429.
+    for header, value in gateway.response_headers(record).items():
+        response.headers[header] = value
 
     return AssessResponse(
         word=word,
@@ -743,7 +796,20 @@ async def health() -> HealthResponse:
         espeak_voices_ready=voices,
         espeak_voices_total=len(SUPPORTED_LANGUAGES),
         ready=fully_ready,
+        control_plane=gateway.health(),
     )
+
+
+@app.get("/me")
+async def me(request: Request) -> dict:
+    """What the caller's key is entitled to: plan, limits, quota, expiry.
+
+    Lets a customer see their own state without an admin — and lets them
+    check whether a renewal has landed yet (the service caches keys for a
+    minute, so a panel change is not instant here).
+    """
+    record = await gateway.inspect(request.headers)
+    return gateway.describe(record)
 
 
 # --------------------------------------------------------------------------- #

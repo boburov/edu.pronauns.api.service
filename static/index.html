@@ -247,6 +247,16 @@
       </div>
     </div>
 
+    <!-- Kept in localStorage so the demo does not ask on every reload. It is a
+         local dev page; a production key belongs in a server, not a browser. -->
+    <div class="controls" id="apiKeyRow" style="display:none">
+      <div style="grid-column:1/-1">
+        <label for="apiKey">API key</label>
+        <input type="password" id="apiKey" placeholder="pk_xxxxxxxx.…"
+               autocomplete="off" spellcheck="false" />
+      </div>
+    </div>
+
     <div class="record-wrap">
       <button class="rec-btn" id="recBtn" aria-label="Record">
         <span class="rec-icon"></span>
@@ -318,7 +328,34 @@
     verdict: document.getElementById("verdict"),
     predPh: document.getElementById("predPh"),
     refPh: document.getElementById("refPh"),
+    apiKey: document.getElementById("apiKey"),
+    apiKeyRow: document.getElementById("apiKeyRow"),
   };
+
+  // The key field only appears when the server actually requires one, so a
+  // local unmetered run keeps the original one-tap flow.
+  const KEY_STORE = "pronunciation-api-key";
+  els.apiKey.value = localStorage.getItem(KEY_STORE) || "";
+  els.apiKey.addEventListener("change", () =>
+    localStorage.setItem(KEY_STORE, els.apiKey.value.trim())
+  );
+
+  async function detectAuth() {
+    try {
+      const res = await fetch(API + "/health");
+      const data = await res.json();
+      if (data.control_plane && data.control_plane.enforced) {
+        els.apiKeyRow.style.display = "";
+      }
+    } catch (e) {
+      /* health is unreachable — the record button will report it anyway */
+    }
+  }
+
+  function authHeaders() {
+    const key = els.apiKey.value.trim();
+    return key ? { "X-API-Key": key } : {};
+  }
 
   let mediaRecorder = null;
   let chunks = [];
@@ -394,10 +431,29 @@
     fd.append("language", els.lang.value);
 
     try {
-      const res = await fetch(API + "/assess", { method: "POST", body: fd });
+      const res = await fetch(API + "/assess", {
+        method: "POST",
+        body: fd,
+        headers: authHeaders(),
+      });
       const data = await res.json();
       if (!res.ok) {
-        showError(data.detail || "Something went wrong.");
+        // A 401/402/403/429 is about the key or the plan, not the recording —
+        // say so, otherwise the user keeps re-recording a fine clip.
+        if (res.status === 401 || res.status === 403) {
+          els.apiKeyRow.style.display = "";
+          showError((data.detail || "Unauthorized.") + " Check your API key.");
+        } else if (res.status === 402) {
+          showError((data.detail || "Subscription inactive.") + " Renew to continue.");
+        } else if (res.status === 429) {
+          const wait = res.headers.get("Retry-After");
+          showError(
+            (data.detail || "Too many requests.") +
+              (wait ? ` Retry in ${wait}s.` : "")
+          );
+        } else {
+          showError(data.detail || "Something went wrong.");
+        }
       } else {
         renderResult(data);
       }
@@ -472,6 +528,7 @@
   function hideResult() { els.result.classList.remove("show"); }
 
   loadLanguages();
+  detectAuth();
 </script>
 </body>
 </html>
