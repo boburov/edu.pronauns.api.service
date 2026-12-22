@@ -70,6 +70,18 @@ uvicorn app:app --reload
 Then open **http://127.0.0.1:8000** in a browser, pick a language, type a word,
 and tap the record button.
 
+### Docker
+
+```bash
+docker build -t pronunciation .
+docker run -d --name pronunciation -p 127.0.0.1:8000:8000 \
+  --env-file .env -e HF_HOME=/cache/huggingface -v hfcache:/cache pronunciation
+```
+
+The phoneme model (~1.2 GB) is downloaded into the `hfcache` volume on the first
+start; `/health` says `"ready":true` when it is loaded. `constraints.txt` pins the
+package versions: phonemes and scores can shift with them.
+
 ## API
 
 ### `POST /assess`
